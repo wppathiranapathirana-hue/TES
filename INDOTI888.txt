@@ -1,0 +1,483 @@
+from pathlib import Path
+import zipfile, textwrap, os
+
+root = Path("/mnt/data/shank-gym")
+public = root / "public"
+public.mkdir(parents=True, exist_ok=True)
+
+files = {
+"package.json": r'''{
+  "name": "shank-gym",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SHANK GYM luxury membership website with PayHere checkout",
+  "scripts": { "start": "node server.js", "dev": "node --watch server.js" },
+  "dependencies": {
+    "better-sqlite3": "^11.8.1",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-session": "^1.18.1",
+    "helmet": "^8.0.0"
+  }
+}''',
+".env.example": r'''PORT=3000
+BASE_URL=http://localhost:3000
+
+# PayHere sandbox credentials for testing.
+# Get these from your PayHere merchant account.
+PAYHERE_MERCHANT_ID=YOUR_SANDBOX_MERCHANT_ID
+PAYHERE_MERCHANT_SECRET=YOUR_SANDBOX_MERCHANT_SECRET
+PAYHERE_MODE=sandbox
+
+# Admin login password. Change this before deployment.
+ADMIN_PASSWORD=change-this-to-a-long-random-password
+SESSION_SECRET=change-this-to-a-long-random-session-secret
+''',
+".gitignore": r'''node_modules/
+.env
+data/
+.DS_Store
+''',
+"server.js": r'''require("dotenv").config();
+
+const express = require("express");
+const session = require("express-session");
+const helmet = require("helmet");
+const Database = require("better-sqlite3");
+const crypto = require("crypto");
+const path = require("path");
+
+const app = express();
+const PORT = Number(process.env.PORT || 3000);
+const BASE_URL = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\/$/, "");
+const PAYHERE_MODE = process.env.PAYHERE_MODE === "live" ? "live" : "sandbox";
+const PAYHERE_URL = PAYHERE_MODE === "live"
+  ? "https://www.payhere.lk/pay/checkout"
+  : "https://sandbox.payhere.lk/pay/checkout";
+
+const MERCHANT_ID = process.env.PAYHERE_MERCHANT_ID || "";
+const MERCHANT_SECRET = process.env.PAYHERE_MERCHANT_SECRET || "";
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
+const SESSION_SECRET = process.env.SESSION_SECRET || "development-only-change-me";
+
+const plans = {
+  basic:   { name: "Basic Membership", amount: 3000, durationDays: 30 },
+  premium: { name: "Premium Membership", amount: 5000, durationDays: 30 },
+  vip:     { name: "VIP Membership", amount: 8000, durationDays: 30 }
+};
+
+const db = new Database(path.join(__dirname, "shank-gym.sqlite"));
+db.pragma("journal_mode = WAL");
+db.exec(`
+  CREATE TABLE IF NOT EXISTS members (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    address TEXT NOT NULL,
+    city TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY,
+    member_id INTEGER NOT NULL,
+    plan_key TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'LKR',
+    status TEXT NOT NULL DEFAULT 'pending',
+    payment_id TEXT,
+    payment_method TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    paid_at TEXT,
+    FOREIGN KEY(member_id) REFERENCES members(id)
+  );
+`);
+
+app.use(helmet({ contentSecurityPolicy: false }));
+app.use(express.urlencoded({ extended: false }));
+app.use(express.json({ limit: "20kb" }));
+app.use(session({
+  name: "shankgym.sid",
+  secret: SESSION_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    maxAge: 2 * 60 * 60 * 1000
+  }
+}));
+app.use(express.static(path.join(__dirname, "public")));
+
+function md5(value) {
+  return crypto.createHash("md5").update(String(value), "utf8").digest("hex").toUpperCase();
+}
+function makeCheckoutHash(orderId, amount, currency) {
+  const formattedAmount = Number(amount).toFixed(2);
+  return md5(MERCHANT_ID + orderId + formattedAmount + currency + md5(MERCHANT_SECRET));
+}
+function safeEqual(a, b) {
+  const aa = Buffer.from(String(a || ""));
+  const bb = Buffer.from(String(b || ""));
+  return aa.length === bb.length && crypto.timingSafeEqual(aa, bb);
+}
+function requireAdmin(req, res, next) {
+  if (req.session && req.session.admin === true) return next();
+  return res.status(401).json({ error: "Please log in as administrator." });
+}
+
+app.get("/api/config", (req, res) => {
+  res.json({
+    brand: "SHANK GYM",
+    currency: "LKR",
+    plans: Object.entries(plans).map(([key, p]) => ({
+      key, name: p.name, amount: p.amount, durationDays: p.durationDays
+    }))
+  });
+});
+
+// Create a pending order on the server. Prices are never trusted from the browser.
+app.post("/api/checkout", (req, res) => {
+  if (!MERCHANT_ID || !MERCHANT_SECRET) {
+    return res.status(503).json({ error: "Online payments are not configured yet. Add your PayHere credentials to .env." });
+  }
+
+  const { name, email, phone, address, city, planKey } = req.body || {};
+  const plan = plans[planKey];
+
+  if (!plan) return res.status(400).json({ error: "Please choose a valid membership plan." });
+  if (![name, email, phone, address, city].every(v => typeof v === "string" && v.trim())) {
+    return res.status(400).json({ error: "Please complete all required fields." });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+    return res.status(400).json({ error: "Please enter a valid email address." });
+  }
+
+  const clean = value => value.trim().slice(0, 120);
+  const orderId = "SG" + Date.now() + crypto.randomBytes(3).toString("hex").toUpperCase();
+
+  const insertMember = db.prepare(
+    "INSERT INTO members (name,email,phone,address,city) VALUES (?,?,?,?,?)"
+  );
+  const insertOrder = db.prepare(
+    "INSERT INTO orders (id,member_id,plan_key,amount,currency,status) VALUES (?,?,?,?,?,'pending')"
+  );
+
+  const create = db.transaction(() => {
+    const member = insertMember.run(clean(name), clean(email), clean(phone), clean(address), clean(city));
+    insertOrder.run(orderId, member.lastInsertRowid, planKey, plan.amount, "LKR");
+  });
+  create();
+
+  const fields = {
+    merchant_id: MERCHANT_ID,
+    return_url: `${BASE_URL}/payment-return.html?order_id=${encodeURIComponent(orderId)}`,
+    cancel_url: `${BASE_URL}/payment-cancel.html?order_id=${encodeURIComponent(orderId)}`,
+    notify_url: `${BASE_URL}/api/payhere-notify`,
+    first_name: clean(name).split(/\s+/)[0],
+    last_name: clean(name).split(/\s+/).slice(1).join(" ") || "-",
+    email: clean(email),
+    phone: clean(phone),
+    address: clean(address),
+    city: clean(city),
+    country: "Sri Lanka",
+    order_id: orderId,
+    items: plan.name,
+    currency: "LKR",
+    amount: plan.amount.toFixed(2),
+    hash: makeCheckoutHash(orderId, plan.amount, "LKR")
+  };
+
+  res.json({ checkoutUrl: PAYHERE_URL, fields });
+});
+
+// PayHere server-to-server callback. Only a verified status_code=2 activates membership.
+app.post("/api/payhere-notify", (req, res) => {
+  const p = req.body || {};
+  const expected = md5(
+    String(p.merchant_id || "") +
+    String(p.order_id || "") +
+    String(p.payhere_amount || "") +
+    String(p.payhere_currency || "") +
+    String(p.status_code || "") +
+    md5(MERCHANT_SECRET)
+  );
+
+  if (!MERCHANT_SECRET || p.merchant_id !== MERCHANT_ID || !safeEqual(expected, p.md5sig)) {
+    return res.status(400).send("Invalid payment notification");
+  }
+
+  const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(p.order_id);
+  if (!order) return res.status(404).send("Order not found");
+
+  const amountMatches = Number(p.payhere_amount).toFixed(2) === Number(order.amount).toFixed(2);
+  if (p.payhere_currency !== order.currency || !amountMatches) {
+    return res.status(400).send("Payment details do not match order");
+  }
+
+  if (String(p.status_code) === "2" && order.status !== "paid") {
+    db.prepare(`
+      UPDATE orders
+      SET status='paid', payment_id=?, payment_method=?, paid_at=CURRENT_TIMESTAMP
+      WHERE id=?
+    `).run(String(p.payment_id || ""), String(p.method || ""), order.id);
+  } else if (order.status === "pending" && ["0", "-1", "-2", "-3"].includes(String(p.status_code))) {
+    db.prepare("UPDATE orders SET status=? WHERE id=?")
+      .run(String(p.status_code) === "0" ? "pending" : "failed", order.id);
+  }
+
+  res.send("OK");
+});
+
+app.get("/api/order/:id", (req, res) => {
+  const order = db.prepare(`
+    SELECT o.id, o.plan_key, o.amount, o.currency, o.status, o.created_at,
+           o.paid_at, m.name
+    FROM orders o JOIN members m ON m.id=o.member_id
+    WHERE o.id=?
+  `).get(req.params.id);
+  if (!order) return res.status(404).json({ error: "Order not found." });
+  res.json(order);
+});
+
+// Admin login
+app.post("/api/admin/login", (req, res) => {
+  if (!ADMIN_PASSWORD) return res.status(503).json({ error: "Set ADMIN_PASSWORD in .env first." });
+  if (!safeEqual(req.body.password, ADMIN_PASSWORD)) {
+    return res.status(401).json({ error: "Incorrect password." });
+  }
+  req.session.admin = true;
+  res.json({ ok: true });
+});
+app.post("/api/admin/logout", (req, res) => {
+  req.session.destroy(() => res.json({ ok: true }));
+});
+app.get("/api/admin/summary", requireAdmin, (req, res) => {
+  const totals = db.prepare(`
+    SELECT COUNT(*) AS orders,
+      SUM(CASE WHEN status='paid' THEN 1 ELSE 0 END) AS paidOrders,
+      COALESCE(SUM(CASE WHEN status='paid' THEN amount ELSE 0 END),0) AS revenue
+    FROM orders
+  `).get();
+  const orders = db.prepare(`
+    SELECT o.id, m.name, m.email, m.phone, o.plan_key, o.amount, o.status, o.created_at, o.paid_at
+    FROM orders o JOIN members m ON m.id=o.member_id
+    ORDER BY o.created_at DESC LIMIT 100
+  `).all();
+  res.json({ totals, orders });
+});
+
+app.get("/health", (req, res) => res.json({ ok: true }));
+
+app.listen(PORT, () => {
+  console.log(`SHANK GYM running at ${BASE_URL}`);
+  console.log(`PayHere mode: ${PAYHERE_MODE}`);
+});
+''',
+"public/index.html": r'''<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="SHANK GYM luxury fitness club. Choose a membership and start your fitness journey.">
+  <title>SHANK GYM | Build Your Legacy</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="site-header">
+  <a class="brand" href="#home">SHANK<span> GYM</span><small>FITNESS CLUB</small></a>
+  <button class="nav-toggle" id="navToggle" aria-label="Toggle navigation">☰</button>
+  <nav id="nav">
+    <a href="#about">Our Club</a><a href="#programs">Programs</a>
+    <a href="#membership">Membership</a><a href="#contact">Contact</a>
+    <a class="nav-cta" href="#membership">JOIN NOW</a>
+  </nav>
+</header>
+
+<main>
+  <section class="hero" id="home">
+    <div class="hero-shade"></div>
+    <div class="hero-content reveal">
+      <p class="eyebrow">WELCOME TO THE SHANK STANDARD</p>
+      <h1>BUILT BY<br><em>DISCIPLINE.</em></h1>
+      <p class="hero-copy">Strength is earned. Confidence is built. Your next chapter starts here.</p>
+      <a class="gold-button" href="#membership">EXPLORE MEMBERSHIPS <span>↗</span></a>
+      <div class="hero-note">TRAIN WITH PURPOSE <b>·</b> LIVE WITH POWER</div>
+    </div>
+    <div class="hero-index">01 / FITNESS. STRENGTH. COMMUNITY.</div>
+  </section>
+
+  <section class="intro section" id="about">
+    <div class="section-kicker">THE SHANK EXPERIENCE</div>
+    <h2>MORE THAN A GYM.<br><em>A STANDARD OF YOUR OWN.</em></h2>
+    <p>Welcome to SHANK GYM — a place to build strength, sharpen discipline and become a stronger version of yourself. From your first session to your next personal best, make every rep count.</p>
+    <a class="text-link" href="#programs">DISCOVER OUR PROGRAMS ↗</a>
+  </section>
+
+  <section class="programs section" id="programs">
+    <div class="section-heading">
+      <div><div class="section-kicker">TRAIN WITH INTENTION</div><h2>FIND YOUR <em>POWER.</em></h2></div>
+      <p>Focused training for every stage of your fitness journey.</p>
+    </div>
+    <div class="program-grid">
+      <article class="program-card program-one"><div><span>01 / STRENGTH</span><h3>WEIGHT<br>TRAINING</h3><p>Build strength with purpose.</p></div></article>
+      <article class="program-card program-two"><div><span>02 / TRANSFORM</span><h3>BODY<br>BUILDING</h3><p>Work towards your physique goals.</p></div></article>
+      <article class="program-card program-three"><div><span>03 / CONDITION</span><h3>FITNESS &<br>WELLNESS</h3><p>Improve endurance and energy.</p></div></article>
+    </div>
+  </section>
+
+  <section class="membership section" id="membership">
+    <div class="section-kicker">YOUR COMMITMENT STARTS HERE</div>
+    <h2>CHOOSE YOUR <em>MEMBERSHIP.</em></h2>
+    <p class="section-lead">Transparent monthly membership options. Select a plan to register and pay securely online.</p>
+    <div class="price-grid">
+      <article class="price-card">
+        <div class="plan-label">THE ESSENTIAL</div><h3>BASIC</h3>
+        <div class="price">LKR 3,000<span> / month</span></div>
+        <ul><li>Gym floor access</li><li>Strength equipment</li><li>30-day membership</li></ul>
+        <button class="outline-button choose-plan" data-plan="basic">CHOOSE BASIC</button>
+      </article>
+      <article class="price-card popular">
+        <div class="popular-tag">MEMBER FAVOURITE</div>
+        <div class="plan-label">THE ELEVATED</div><h3>PREMIUM</h3>
+        <div class="price">LKR 5,000<span> / month</span></div>
+        <ul><li>Gym floor access</li><li>Personal training guidance</li><li>30-day membership</li></ul>
+        <button class="gold-button choose-plan" data-plan="premium">CHOOSE PREMIUM</button>
+      </article>
+      <article class="price-card">
+        <div class="plan-label">THE ELITE</div><h3>VIP</h3>
+        <div class="price">LKR 8,000<span> / month</span></div>
+        <ul><li>Gym floor access</li><li>Personal training support</li><li>Priority fitness guidance</li><li>30-day membership</li></ul>
+        <button class="outline-button choose-plan" data-plan="vip">CHOOSE VIP</button>
+      </article>
+    </div>
+    <p class="fine-print">Prices are example rates and can be changed in server.js before launch.</p>
+  </section>
+
+  <section class="join section" id="join">
+    <div class="join-copy"><div class="section-kicker">TAKE THE FIRST STEP</div><h2>YOUR NEXT<br><em>LEVEL AWAITS.</em></h2><p>Complete the form. You will be redirected to PayHere to make a secure payment.</p></div>
+    <form id="joinForm" class="join-form">
+      <h3>MEMBERSHIP REGISTRATION</h3>
+      <label>Full name<input name="name" required maxlength="120" placeholder="Your full name"></label>
+      <label>Email address<input name="email" type="email" required maxlength="120" placeholder="you@example.com"></label>
+      <label>Mobile number<input name="phone" type="tel" required maxlength="30" placeholder="07X XXX XXXX"></label>
+      <label>Address<input name="address" required maxlength="120" placeholder="Street address"></label>
+      <label>City<input name="city" required maxlength="120" placeholder="Your city"></label>
+      <label>Membership plan<select name="planKey" id="planSelect" required>
+        <option value="basic">Basic — LKR 3,000</option>
+        <option value="premium">Premium — LKR 5,000</option>
+        <option value="vip">VIP — LKR 8,000</option>
+      </select></label>
+      <button class="gold-button full-button" type="submit" id="payButton">CONTINUE TO SECURE PAYMENT ↗</button>
+      <p class="form-note">Your payment details are entered on PayHere's secure checkout page. SHANK GYM does not collect or store your card number.</p>
+      <p id="formMessage" class="form-message" role="status"></p>
+    </form>
+  </section>
+
+  <section class="contact section" id="contact">
+    <div class="section-kicker">WE'RE READY WHEN YOU ARE</div>
+    <h2>LET'S GET <em>STRONGER.</em></h2>
+    <p>Questions about membership? Contact the SHANK GYM team.</p>
+    <div class="contact-links"><a href="tel:0718079900">CALL 071 807 9900</a><a href="https://wa.me/94718079900" target="_blank" rel="noopener">WHATSAPP US ↗</a></div>
+  </section>
+</main>
+
+<footer><a class="brand" href="#home">SHANK<span> GYM</span><small>FITNESS CLUB</small></a><p>BUILD YOUR BODY. MASTER YOUR LIFE.</p><small>© <span id="year"></span> SHANK GYM. ALL RIGHTS RESERVED.</small></footer>
+<script src="/app.js"></script>
+</body>
+</html>''',
+"public/style.css": r'''@import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800;900&family=DM+Sans:wght@400;500;600;700&display=swap');
+:root{--gold:#d6ad62;--gold2:#f0d49b;--bg:#090909;--panel:#141414;--muted:#a7a39b;--line:#34312b}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:#f6f3ed;font-family:'DM Sans',sans-serif}a{color:inherit;text-decoration:none}.site-header{height:88px;padding:0 7%;display:flex;align-items:center;justify-content:space-between;background:#080808;border-bottom:1px solid #29251e;position:sticky;top:0;z-index:20}.brand{font-family:'Barlow Condensed',sans-serif;font-size:30px;font-weight:900;letter-spacing:1px}.brand span{color:var(--gold)}.brand small{display:block;font:9px 'DM Sans',sans-serif;letter-spacing:4px;color:#aaa;margin-top:-3px}.site-header nav{display:flex;align-items:center;gap:30px}.site-header nav a{font-size:11px;letter-spacing:1.3px;font-weight:700}.site-header nav a:hover,.text-link:hover{color:var(--gold)}.site-header nav .nav-cta{border:1px solid var(--gold);padding:13px 19px;color:var(--gold)}.nav-toggle{display:none;background:none;color:white;border:0;font-size:25px}.hero{min-height:690px;height:calc(100vh - 88px);max-height:900px;position:relative;display:flex;align-items:center;padding:8% 10%;background:url('https://images.unsplash.com/photo-1534438327276-14e5300c3a48?auto=format&fit=crop&w=2000&q=85') center 45%/cover}.hero-shade{position:absolute;inset:0;background:linear-gradient(90deg,rgba(0,0,0,.95),rgba(0,0,0,.62) 48%,rgba(0,0,0,.12)),linear-gradient(0deg,rgba(0,0,0,.5),transparent 40%)}.hero-content{position:relative;max-width:680px}.eyebrow,.section-kicker{font-size:10px;letter-spacing:4px;color:var(--gold);font-weight:700}.hero h1,.section h2{font-family:'Barlow Condensed',sans-serif;font-weight:900;line-height:.91;letter-spacing:1px}.hero h1{font-size:clamp(76px,11vw,145px);margin:27px 0}.hero h1 em,.section h2 em{font-style:normal;color:var(--gold)}.hero-copy{font-size:16px;color:#d0ccc4;max-width:420px;line-height:1.8;margin-bottom:34px}.gold-button,.outline-button{display:inline-flex;justify-content:center;align-items:center;gap:20px;min-height:52px;padding:0 24px;font-size:10px;font-weight:800;letter-spacing:1.4px;cursor:pointer;transition:.2s}.gold-button{background:var(--gold);color:#17130c;border:1px solid var(--gold)}.gold-button:hover{background:var(--gold2);border-color:var(--gold2)}.hero-index{position:absolute;right:7%;bottom:35px;color:#c2b9a8;font-size:9px;letter-spacing:2px}.hero-note{margin-top:60px;font-size:9px;letter-spacing:3px;color:#b9b4aa}.hero-note b{color:var(--gold);padding:0 8px}.section{padding:110px 8%}.intro{text-align:center;max-width:1000px;margin:auto}.section h2{font-size:clamp(45px,6vw,76px);margin:22px 0}.intro>p,.section-lead{max-width:690px;margin:25px auto;color:var(--muted);line-height:1.9;font-size:14px}.text-link{display:inline-block;color:var(--gold);font-size:10px;letter-spacing:2px;font-weight:700;margin-top:15px}.programs{background:#10100f}.section-heading{display:flex;align-items:end;justify-content:space-between;margin-bottom:35px}.section-heading h2{margin-bottom:0}.section-heading>p{color:var(--muted);font-size:13px;max-width:260px;line-height:1.8}.program-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}.program-card{height:390px;display:flex;align-items:end;padding:27px;background-size:cover;background-position:center;position:relative;overflow:hidden}.program-card:before{content:"";position:absolute;inset:0;background:linear-gradient(0deg,rgba(0,0,0,.95),transparent 85%)}.program-card>div{position:relative}.program-card span{font-size:9px;letter-spacing:2px;color:var(--gold)}.program-card h3{font:800 42px/.9 'Barlow Condensed',sans-serif;margin:14px 0}.program-card p{font-size:12px;color:#c8c4bc}.program-one{background-image:url('https://images.unsplash.com/photo-1583454110551-21f2fa2afe61?auto=format&fit=crop&w=900&q=80')}.program-two{background-image:url('https://images.unsplash.com/photo-1534438327276-14e5300c3a48?auto=format&fit=crop&w=900&q=80')}.program-three{background-image:url('https://images.unsplash.com/photo-1517836357463-d25dfeac3438?auto=format&fit=crop&w=900&q=80')}.membership{text-align:center}.price-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;text-align:left;margin-top:55px}.price-card{position:relative;background:var(--panel);border:1px solid var(--line);padding:35px 30px}.price-card.popular{border-color:var(--gold);transform:translateY(-10px)}.popular-tag{position:absolute;right:0;top:0;background:var(--gold);color:#17130c;padding:9px 13px;font-size:8px;font-weight:900;letter-spacing:1px}.plan-label{font-size:9px;letter-spacing:3px;color:var(--gold)}.price-card h3{font:800 37px 'Barlow Condensed',sans-serif;margin:12px 0}.price{font:700 30px 'Barlow Condensed',sans-serif;color:var(--gold2);margin:22px 0}.price span{font:11px 'DM Sans',sans-serif;color:#aaa}.price-card ul{list-style:none;padding:0;margin:25px 0 32px;min-height:90px}.price-card li{font-size:12px;color:#c4c0b8;padding:9px 0;border-bottom:1px solid #292929}.price-card li:before{content:'✦';color:var(--gold);margin-right:10px}.outline-button{width:100%;background:transparent;border:1px solid var(--gold);color:var(--gold)}.outline-button:hover{background:var(--gold);color:#111}.price-card .gold-button{width:100%}.fine-print{font-size:10px;color:#777;margin-top:25px}.join{background:#111;display:grid;grid-template-columns:1fr 1fr;gap:9%;align-items:center}.join-copy h2{font-size:clamp(55px,7vw,90px)}.join-copy p{color:var(--muted);line-height:1.8;max-width:370px}.join-form{background:#191919;border:1px solid #34312b;padding:35px;display:grid;gap:15px}.join-form h3{font:700 24px 'Barlow Condensed',sans-serif;letter-spacing:1px;margin:0 0 10px}.join-form label{font-size:10px;color:#c9c3b8;letter-spacing:.5px;display:grid;gap:7px}.join-form input,.join-form select{width:100%;height:45px;background:#0c0c0c;color:white;border:1px solid #38352f;padding:0 12px;font:12px 'DM Sans',sans-serif;outline:none}.join-form input:focus,.join-form select:focus{border-color:var(--gold)}.full-button{width:100%;margin-top:7px}.form-note,.form-message{font-size:10px;color:#999;line-height:1.7}.form-message{color:var(--gold)}.contact{text-align:center}.contact>p{color:var(--muted);font-size:13px}.contact-links{display:flex;justify-content:center;gap:14px;margin-top:30px}.contact-links a{border:1px solid var(--gold);padding:15px 22px;color:var(--gold);font-size:10px;font-weight:800;letter-spacing:1px}.contact-links a:hover{background:var(--gold);color:#111}footer{padding:40px 8%;border-top:1px solid #2b2924;text-align:center}footer p{font-size:9px;letter-spacing:2px;color:#aaa;margin:22px 0}footer>small{font-size:9px;color:#777;letter-spacing:1px}
+@media(max-width:850px){.site-header{padding:0 5%}.site-header nav{gap:14px}.site-header nav a{font-size:9px}.section{padding:80px 6%}.join{gap:35px}.program-card{height:320px}}
+@media(max-width:650px){.site-header{height:75px}.nav-toggle{display:block}.site-header nav{display:none;position:absolute;top:74px;left:0;right:0;background:#090909;padding:22px 7%;flex-direction:column;align-items:flex-start;border-bottom:1px solid var(--line)}.site-header nav.open{display:flex}.hero{height:720px;min-height:0;padding:12% 7%;background-position:58% center}.hero h1{font-size:78px}.hero-index{font-size:8px}.section-heading{display:block}.section-heading>p{margin-top:20px}.program-grid,.price-grid{grid-template-columns:1fr}.program-card{height:350px}.price-card.popular{transform:none}.join{grid-template-columns:1fr}.join-form{padding:25px 18px}.contact-links{flex-direction:column;max-width:280px;margin:30px auto}.section h2{font-size:53px}}
+''',
+"public/app.js": r'''const navToggle = document.getElementById("navToggle");
+const nav = document.getElementById("nav");
+navToggle.addEventListener("click", () => nav.classList.toggle("open"));
+nav.querySelectorAll("a").forEach(a => a.addEventListener("click", () => nav.classList.remove("open")));
+
+document.getElementById("year").textContent = new Date().getFullYear();
+
+document.querySelectorAll(".choose-plan").forEach(button => {
+  button.addEventListener("click", () => {
+    document.getElementById("planSelect").value = button.dataset.plan;
+    document.getElementById("join").scrollIntoView({ behavior: "smooth" });
+  });
+});
+
+const form = document.getElementById("joinForm");
+const payButton = document.getElementById("payButton");
+const message = document.getElementById("formMessage");
+
+form.addEventListener("submit", async event => {
+  event.preventDefault();
+  message.textContent = "";
+  payButton.disabled = true;
+  payButton.textContent = "PREPARING SECURE CHECKOUT...";
+
+  const data = Object.fromEntries(new FormData(form).entries());
+
+  try {
+    const response = await fetch("/api/checkout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data)
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Unable to start checkout.");
+
+    const checkoutForm = document.createElement("form");
+    checkoutForm.method = "POST";
+    checkoutForm.action = result.checkoutUrl;
+
+    Object.entries(result.fields).forEach(([key, value]) => {
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = key;
+      input.value = value;
+      checkoutForm.appendChild(input);
+    });
+
+    document.body.appendChild(checkoutForm);
+    checkoutForm.submit();
+  } catch (error) {
+    message.textContent = error.message;
+    payButton.disabled = false;
+    payButton.textContent = "CONTINUE TO SECURE PAYMENT ↗";
+  }
+});
+''',
+"public/payment-return.html": r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Payment status | SHANK GYM</title><link rel="stylesheet" href="/style.css"></head><body><main class="section" style="max-width:760px;margin:auto;text-align:center"><div class="section-kicker">SHANK GYM MEMBERSHIP</div><h2>PAYMENT <em>STATUS</em></h2><p id="status" class="intro">Checking your payment confirmation. Please wait...</p><a class="gold-button" href="/">RETURN TO HOME</a></main><script>
+const id=new URLSearchParams(location.search).get("order_id");
+const el=document.getElementById("status");
+async function check(){if(!id){el.textContent="No order reference was provided.";return}
+try{const r=await fetch("/api/order/"+encodeURIComponent(id));const d=await r.json();if(!r.ok)throw Error(d.error);
+if(d.status==="paid"){el.textContent="Payment confirmed. Thank you, "+d.name+"! Your "+d.plan_key.toUpperCase()+" membership payment has been received. Please contact SHANK GYM to confirm your membership start date."}
+else{el.textContent="Your payment status is: "+d.status+". If you have just paid, please refresh this page in a moment. Your membership is activated only after PayHere confirms the payment."}}
+catch(e){el.textContent=e.message}}
+check();setInterval(check,5000);
+</script></body></html>''',
+"public/payment-cancel.html": r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Payment cancelled | SHANK GYM</title><link rel="stylesheet" href="/style.css"></head><body><main class="section" style="max-width:760px;margin:auto;text-align:center"><div class="section-kicker">SHANK GYM MEMBERSHIP</div><h2>CHECKOUT <em>CANCELLED</em></h2><p class="intro">Your checkout was cancelled. No successful payment has been recorded. You can return to the membership page and try again.</p><a class="gold-button" href="/#membership">BACK TO MEMBERSHIPS</a></main></body></html>''',
+"public/admin.html": r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SHANK GYM Admin</title><link rel="stylesheet" href="/style.css"><style>.admin-wrap{max-width:1100px;margin:auto;padding:55px 6%}.admin-box{background:#171717;padding:25px;border:1px solid #39352c;margin:20px 0}.admin-box input{padding:13px;background:#090909;color:white;border:1px solid #555}.admin-stats{display:flex;gap:20px;flex-wrap:wrap}.admin-stats div{background:#222;padding:20px;min-width:150px}.admin-stats strong{display:block;color:#d6ad62;font-size:25px}table{width:100%;border-collapse:collapse;font-size:12px}td,th{text-align:left;padding:12px;border-bottom:1px solid #383838}th{color:#d6ad62} .table-scroll{overflow-x:auto}</style></head><body><header class="site-header"><a class="brand" href="/">SHANK<span> GYM</span><small>ADMINISTRATION</small></a><a href="/">VIEW WEBSITE ↗</a></header><main class="admin-wrap"><div class="section-kicker">PRIVATE AREA</div><h2>ADMIN <em>DASHBOARD</em></h2><section id="login" class="admin-box"><h3>ADMIN LOGIN</h3><p>Enter the administrator password configured in your server .env file.</p><form id="loginForm"><input id="password" type="password" placeholder="Admin password" required><button class="gold-button">LOG IN</button></form><p id="loginMessage"></p></section><section id="dashboard" hidden><div class="admin-stats"><div>Orders<strong id="orders">0</strong></div><div>Paid orders<strong id="paid">0</strong></div><div>Revenue (LKR)<strong id="revenue">0</strong></div></div><div class="admin-box"><button id="refresh" class="outline-button">REFRESH</button> <button id="logout" class="outline-button">LOG OUT</button><p id="dashMessage"></p><div class="table-scroll"><table><thead><tr><th>Order</th><th>Member</th><th>Email</th><th>Phone</th><th>Plan</th><th>Amount</th><th>Status</th><th>Date</th></tr></thead><tbody id="rows"></tbody></table></div></div></section></main><script>
+const login=document.getElementById("login"),dash=document.getElementById("dashboard"),msg=document.getElementById("loginMessage");
+async function load(){const r=await fetch("/api/admin/summary");if(!r.ok){login.hidden=false;dash.hidden=true;return}const d=await r.json();login.hidden=true;dash.hidden=false;document.getElementById("orders").textContent=d.totals.orders||0;document.getElementById("paid").textContent=d.totals.paidOrders||0;document.getElementById("revenue").textContent=Number(d.totals.revenue||0).toLocaleString();document.getElementById("rows").innerHTML=d.orders.map(o=>`<tr><td>${esc(o.id)}</td><td>${esc(o.name)}</td><td>${esc(o.email)}</td><td>${esc(o.phone)}</td><td>${esc(o.plan_key)}</td><td>${Number(o.amount).toLocaleString()}</td><td>${esc(o.status)}</td><td>${esc(o.created_at)}</td></tr>`).join("")}
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+document.getElementById("loginForm").addEventListener("submit",async e=>{e.preventDefault();const r=await fetch("/api/admin/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({password:document.getElementById("password").value})});const d=await r.json();msg.textContent=d.error||"";if(r.ok)load()});
+document.getElementById("refresh").onclick=load;
+document.getElementById("logout").onclick=async()=>{await fetch("/api/admin/logout",{method:"POST"});load()};
+load();
+</script></body></html>'''
+}
+
+for name, content in files.items():
+    (root / name).write_text(content, encoding="utf-8")
+
+zip_path = Path("/mnt/data/SHANK-GYM-Website.zip")
+with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+    for p in root.rglob("*"):
+        if p.is_file():
+            z.write(p, p.relative_to(root.parent))
+
+print(f"Created {zip_path} with {len(files)} files.")
